@@ -1,0 +1,15 @@
+# Runtime workspaces (host-visible agent working directories)
+/workspaces/*
+!/workspaces/.gitkeep
+
+# Container HOME — generated on first run (.bashrc, .tmux.conf, .claude/settings.json,
+# .codex/config.toml are recreated automatically); everything else is agent
+# session state, credentials, or package caches and must never be committed.
+/sandbox-home/*
+!/sandbox-home/.gitkeep
+
+/cache/*
+!/cache/.gitkeep
+
+/logs/*
+!/logs/.gitkeep

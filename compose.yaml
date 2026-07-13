@@ -1,0 +1,32 @@
+name: sandboxed-agent-workstation
+services:
+  workstation:
+    build:
+      context: .
+    image: sandboxed-agent-workstation:latest
+    container_name: sandboxed-agent-workstation
+    working_dir: /workspaces
+    volumes:
+      - ./workspaces:/workspaces
+      - ./sandbox-home:/home/agent
+      - ./cache:/cache
+      - ./logs:/logs
+    environment:
+      HOME: /home/agent
+      TERM: xterm-256color
+      LANG: C.utf8
+      LC_ALL: C.utf8
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 8g
+    cpus: 4
+    stdin_open: true
+    tty: true

@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP="sandboxed-agent-workstation"
+SERVICE="workstation"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE=(docker compose -f "$ROOT/compose.yaml" --project-directory "$ROOT")
+
+usage() {
+  cat <<USAGE
+Usage:
+  saw doctor
+  saw build
+  saw up [workspace]
+  saw attach [workspace]
+  saw shell [workspace]
+  saw create <workspace>
+  saw list
+  saw agent start <agent> [workspace]
+  saw status
+  saw down
+  saw reset
+
+Examples:
+  ./bin/saw create demo
+  ./bin/saw up demo
+  ./bin/saw agent start codex demo
+USAGE
+}
+
+ensure_dirs() {
+  mkdir -p "$ROOT/workspaces" "$ROOT/sandbox-home" "$ROOT/cache" "$ROOT/logs"
+  if [[ ! -f "$ROOT/sandbox-home/.bashrc" ]]; then
+    cat > "$ROOT/sandbox-home/.bashrc" <<'BASHRC'
+export PS1='[saw \W] \$ '
+alias ll='ls -la'
+alias gs='git status'
+alias gd='git diff'
+case "$PWD" in
+  /workspaces/*) ;;
+  *) cd /workspaces 2>/dev/null || true ;;
+esac
+BASHRC
+  fi
+  if [[ ! -f "$ROOT/sandbox-home/.bash_profile" ]]; then
+    cat > "$ROOT/sandbox-home/.bash_profile" <<'BASHPROFILE'
+# bash reads .bash_profile (not .bashrc) for login shells, which is how
+# `bash -lc '...'` (used throughout the CLI and tmux windows) starts.
+[[ -f ~/.bashrc ]] && source ~/.bashrc
+BASHPROFILE
+  fi
+  if [[ ! -f "$ROOT/sandbox-home/.tmux.conf" ]]; then
+    cat > "$ROOT/sandbox-home/.tmux.conf" <<'TMUX'
+set -g mouse on
+set -g history-limit 50000
+setw -g mode-keys vi
+set -g status-left '#[bold] sandboxed-agent-workstation '
+set -g status-right '#S %H:%M'
+bind r source-file ~/.tmux.conf \; display-message 'tmux config reloaded'
+TMUX
+  fi
+  mkdir -p "$ROOT/sandbox-home/.claude"
+  if [[ ! -f "$ROOT/sandbox-home/.claude/settings.json" ]]; then
+    cat > "$ROOT/sandbox-home/.claude/settings.json" <<'CLAUDESETTINGS'
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.local)",
+      "Read(./.env.*.local)",
+      "Read(**/.env)",
+      "Read(**/.env.local)",
+      "Read(**/.env.*.local)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/id_rsa*)",
+      "Read(**/id_ed25519*)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Read(~/.npmrc)",
+      "Read(~/.netrc)",
+      "Edit(./.env)",
+      "Edit(./.env.local)",
+      "Edit(./.env.*.local)",
+      "Edit(**/.env)",
+      "Edit(**/.env.local)",
+      "Edit(**/.env.*.local)",
+      "Write(./.env)",
+      "Write(./.env.local)",
+      "Write(./.env.*.local)",
+      "Write(**/.env)",
+      "Write(**/.env.local)",
+      "Write(**/.env.*.local)"
+    ],
+    "ask": ["WebSearch"]
+  }
+}
+CLAUDESETTINGS
+  fi
+  mkdir -p "$ROOT/sandbox-home/.codex"
+  if [[ ! -f "$ROOT/sandbox-home/.codex/config.toml" ]]; then
+    cat > "$ROOT/sandbox-home/.codex/config.toml" <<'CODEXTOML'
+# Full-auto: the Docker sandbox (network allowlist, no host mounts, cap_drop)
+# is the trust boundary here, so Codex's own approval/sandbox layer is
+# relaxed rather than doubling up on prompts.
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+CODEXTOML
+  fi
+  if [[ ! -f "$ROOT/sandbox-home/.glm.env.example" ]]; then
+    cat > "$ROOT/sandbox-home/.glm.env.example" <<'GLMENV'
+# Copy this file to .glm.env and fill in your real API key to enable
+# `saw agent start claude-glm` / `just ccglm` (Claude Code against Z.ai's
+# GLM endpoint instead of the Anthropic API). .glm.env itself is gitignored
+# and never generated automatically, since it holds a real credential.
+export ANTHROPIC_AUTH_TOKEN="your_zai_api_key"
+export ANTHROPIC_BASE_URL="https://api.z.ai/api/anthropic"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="glm-4.7"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="glm-5.2[1m]"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="glm-5.2[1m]"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW="1000000"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export API_TIMEOUT_MS="3000000"
+GLMENV
+  fi
+}
+
+workspace_name() { echo "${1:-default}"; }
+workspace_path() { echo "$ROOT/workspaces/$(workspace_name "${1:-default}")"; }
+session_name() { printf 'saw-%s' "$(workspace_name "${1:-default}")" | tr -c 'A-Za-z0-9_-' '-'; }
+container_running() { docker ps --format '{{.Names}}' | grep -qx "$APP"; }
+
+ensure_claude_code() {
+  exec_in bash -lc "command -v claude >/dev/null 2>&1 || npm install -g @anthropic-ai/claude-code"
+}
+
+ensure_codex() {
+  exec_in bash -lc "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex"
+}
+
+ensure_container() {
+  ensure_dirs
+  if ! container_running; then
+    "${COMPOSE[@]}" up -d --build
+  fi
+  ensure_claude_code
+  ensure_codex
+}
+
+exec_in() {
+  "${COMPOSE[@]}" exec --user agent "$SERVICE" "$@"
+}
+
+ensure_workspace() {
+  local ws="$(workspace_name "${1:-default}")"
+  mkdir -p "$(workspace_path "$ws")"
+}
+
+ensure_session() {
+  local ws="$(workspace_name "${1:-default}")"
+  local session="$(session_name "$ws")"
+  ensure_workspace "$ws"
+  ensure_container
+  exec_in bash -lc "tmux has-session -t '$session' 2>/dev/null || tmux new-session -d -s '$session' -n shell -c '/workspaces/$ws'"
+}
+
+attach_session() {
+  local ws="$(workspace_name "${1:-default}")"
+  local session="$(session_name "$ws")"
+  ensure_session "$ws"
+  exec_in tmux attach-session -t "$session"
+}
+
+# The binary that must exist on PATH for this agent.
+agent_binary() {
+  case "$1" in
+    claude-glm) echo "claude" ;;
+    shell) echo "bash" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# The actual command line to run once the binary is confirmed present.
+agent_command() {
+  case "$1" in
+    claude-glm) echo "source ~/.glm.env 2>/dev/null; exec claude" ;;
+    shell) echo "exec bash" ;;
+    *) echo "exec $1" ;;
+  esac
+}
+
+start_agent() {
+  local agent="${1:?agent required}"
+  local ws="$(workspace_name "${2:-default}")"
+  local session="$(session_name "$ws")"
+  local bin="$(agent_binary "$agent")"
+  local cmd="$(agent_command "$agent")"
+  ensure_session "$ws"
+  exec_in bash -lc "if tmux list-windows -t '$session' -F '#W' | grep -qx '$agent'; then tmux select-window -t '$session:$agent'; else tmux new-window -t '$session' -n '$agent' -c '/workspaces/$ws' \"bash -lc 'command -v $bin >/dev/null 2>&1 && { $cmd; } || { echo Agent command not found: $bin; echo Install it inside the container or adjust the registry later.; exec bash; }'\"; fi"
+  attach_session "$ws"
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  help|-h|--help) usage ;;
+  doctor)
+    ensure_dirs
+    echo "saw doctor"
+    command -v docker >/dev/null && echo "✓ docker found" || echo "✗ docker missing"
+    docker compose version >/dev/null 2>&1 && echo "✓ docker compose found" || echo "✗ docker compose missing"
+    [[ -f "$ROOT/compose.yaml" ]] && echo "✓ compose.yaml found"
+    [[ -f "$ROOT/Dockerfile" ]] && echo "✓ Dockerfile found"
+    [[ -d "$ROOT/workspaces" ]] && echo "✓ workspaces/ ready"
+    ;;
+  build)
+    ensure_dirs
+    "${COMPOSE[@]}" build
+    ;;
+  up|open)
+    attach_session "${1:-default}"
+    ;;
+  attach)
+    attach_session "${1:-default}"
+    ;;
+  shell)
+    ensure_session "${1:-default}"
+    exec_in bash -lc "cd '/workspaces/$(workspace_name "${1:-default}")' && exec bash"
+    ;;
+  create)
+    [[ $# -ge 1 ]] || { echo "workspace required"; exit 1; }
+    ensure_dirs
+    ensure_workspace "$1"
+    echo "created: workspaces/$1"
+    ;;
+  list)
+    ensure_dirs
+    find "$ROOT/workspaces" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort || true
+    ;;
+  agent)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      start) start_agent "${1:?agent required}" "${2:-default}" ;;
+      *) usage; exit 1 ;;
+    esac
+    ;;
+  status)
+    "${COMPOSE[@]}" ps
+    if container_running; then
+      exec_in bash -lc "tmux list-sessions 2>/dev/null || true"
+    fi
+    ;;
+  down)
+    "${COMPOSE[@]}" down
+    ;;
+  reset)
+    "${COMPOSE[@]}" down -v --remove-orphans
+    ;;
+  *) usage; exit 1 ;;
+esac
